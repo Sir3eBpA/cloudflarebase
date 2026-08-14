@@ -1,0 +1,48 @@
+{
+	"name": "@cloudflarebase/cli",
+	"version": "0.4.0",
+	"description": "Scaffold and deploy a Cloudflarebase backend on your own Cloudflare account.",
+	"license": "Apache-2.0",
+	"type": "module",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/cloudflarebase/cloudflarebase.git",
+		"directory": "cli"
+	},
+	"homepage": "https://github.com/cloudflarebase/cloudflarebase/tree/main/cli#readme",
+	"bugs": "https://github.com/cloudflarebase/cloudflarebase/issues",
+	"keywords": [
+		"cloudflare",
+		"workers",
+		"durable-objects",
+		"cli",
+		"cloudflarebase",
+		"backend"
+	],
+	"publishConfig": {
+		"access": "public"
+	},
+	"bin": {
+		"cloudflarebase": "./dist/index.js"
+	},
+	"files": [
+		"dist",
+		"NOTICE"
+	],
+	"engines": {
+		"node": ">=20.0.0"
+	},
+	"scripts": {
+		"build": "tsc -p tsconfig.json",
+		"prepublishOnly": "npm run build",
+		"typecheck": "tsc --noEmit"
+	},
+	"dependencies": {
+		"jsonc-parser": "^3.3.1",
+		"zod": "^4.4.3"
+	},
+	"devDependencies": {
+		"@types/node": "^26.1.1",
+		"typescript": "^5.5.2"
+	}
+}

@@ -1,0 +1,821 @@
+/**
+ * Contract between the SvelteKit dashboard and the auth-agent worker.
+ *
+ * Kept as local copies (not imported from agents/auth) so the two workers stay
+ * separate TypeScript projects with their own generated Env types. Keep in
+ * sync with agents/auth/src/agent.ts.
+ *
+ * These are zod schemas rather than bare interfaces so one definition serves
+ * three jobs: the exported types, runtime parsing of responses that cross the
+ * service binding, and the OpenAPI document in $lib/openapi. `.meta({ id })`
+ * names the component in that document; `.describe()` becomes its docs.
+ */
+import { z } from 'zod';
+
+export const authActivityEventSchema = z
+	.object({
+		id: z.string(),
+		type: z.enum([
+			'project.provisioned',
+			'user.created',
+			'user.deleted',
+			'user.role-changed',
+			'session.created',
+			'session.revoked'
+		]),
+		message: z.string(),
+		at: z.iso.datetime()
+	})
+	.meta({ id: 'AuthActivityEvent' });
+
+export const roleDefinitionSchema = z
+	.object({
+		name: z.string().describe('Lowercase role slug, e.g. "admin".'),
+		permissions: z
+			.array(z.string())
+			.describe('Permission keys like "posts:write", or "*" for everything.')
+	})
+	.meta({ id: 'RoleDefinition', description: 'An assignable RBAC role and the keys it grants.' });
+
+export const authAgentStateSchema = z
+	.object({
+		projectId: z.string(),
+		provisionedAt: z.iso.datetime().nullable(),
+		roles: z
+			.array(roleDefinitionSchema)
+			.describe('Role registry; always contains the built-in `user` and `admin`.'),
+		allowedOrigins: z.array(z.string()),
+		enabledSocialProviders: z.array(z.string()),
+		// Tolerant: state persisted before the policy existed still parses, and
+		// the defaults are exactly what those projects were already doing.
+		authPolicy: z
+			.object({
+				allowAnonymous: z.boolean(),
+				requireEmailVerification: z.boolean()
+			})
+			.catch({ allowAnonymous: true, requireEmailVerification: false }),
+		users: z.number().int(),
+		activeSessions: z.number().int(),
+		totalEvents: z.number().int(),
+		lastEventAt: z.iso.datetime().nullable(),
+		events: z.array(authActivityEventSchema)
+	})
+	.meta({
+		id: 'AuthAgentState',
+		description: 'Synced in realtime from the AuthAgent via WebSocket state sync.'
+	});
+
+export const overviewUserSchema = z
+	.object({
+		id: z.string(),
+		name: z.string(),
+		email: z.string(),
+		emailVerified: z.boolean(),
+		isAnonymous: z.boolean(),
+		role: z.string(),
+		providers: z.array(z.string()),
+		createdAt: z.iso.datetime()
+	})
+	.meta({ id: 'OverviewUser' });
+
+export const overviewSessionSchema = z
+	.object({
+		id: z.string(),
+		userId: z.string(),
+		email: z.string().nullable(),
+		ipAddress: z.string().nullable(),
+		userAgent: z.string().nullable(),
+		country: z.string().nullable(),
+		createdAt: z.iso.datetime(),
+		expiresAt: z.iso.datetime()
+	})
+	.meta({ id: 'OverviewSession' });
+
+export const authOverviewSchema = z
+	.object({
+		projectId: z.string(),
+		users: z.array(overviewUserSchema),
+		/** Continuation for `/admin/users`; absent when this is the last page. */
+		usersNextCursor: z.string().optional(),
+		sessions: z.array(overviewSessionSchema),
+		/** Continuation for `/admin/sessions`; absent on the last page. */
+		sessionsNextCursor: z.string().optional(),
+		state: authAgentStateSchema
+	})
+	.meta({ id: 'AuthOverview' });
+
+/** Keyset pages: the cursor is opaque, so the agent's ordering can change
+ * without a client change. */
+export const userPageSchema = z
+	.object({ users: z.array(overviewUserSchema), nextCursor: z.string().optional() })
+	.meta({ id: 'UserPage' });
+
+export const sessionPageSchema = z
+	.object({ sessions: z.array(overviewSessionSchema), nextCursor: z.string().optional() })
+	.meta({ id: 'SessionPage' });
+
+export const authAnalyticsSchema = z
+	.object({
+		projectId: z.string(),
+		dau: z.number().int().describe('Daily active users.'),
+		wau: z.number().int().describe('Weekly active users.'),
+		mau: z.number().int().describe('Monthly active users.'),
+		totalUsers: z.number().int(),
+		registeredUsers: z.number().int(),
+		anonymousUsers: z.number().int(),
+		gmailUsers: z.number().int(),
+		activeSessions: z.number().int(),
+		providers: z.array(z.object({ provider: z.string(), users: z.number().int() })),
+		countries: z.array(z.object({ country: z.string(), sessions: z.number().int() })),
+		activityByDay: z.array(
+			z.object({
+				day: z.string(),
+				signups: z.number().int(),
+				signins: z.number().int()
+			})
+		),
+		engine: z
+			.object({
+				dataset: z.string(),
+				enabled: z.boolean(),
+				status: z.enum(['connected', 'local', 'write-only', 'error']),
+				error: z.string().optional()
+			})
+			.describe('Workers Analytics Engine metrics pipeline.'),
+		eventsLast24h: z
+			.array(z.object({ eventType: z.string(), count: z.number().int() }))
+			.optional()
+			.describe('Event counts from the Analytics Engine SQL API - only when enabled.')
+	})
+	.meta({ id: 'AuthAnalytics' });
+
+export const fleetProjectCountsSchema = z
+	.object({
+		projectId: z.string(),
+		users: z.number().int(),
+		registeredUsers: z.number().int(),
+		anonymousUsers: z.number().int(),
+		activeSessions: z.number().int(),
+		provisionedAt: z.iso.datetime().nullable(),
+		lastEventAt: z.iso.datetime().nullable(),
+		colo: z
+			.string()
+			.nullable()
+			.describe('Cloudflare data center (IATA code) this project runs in.'),
+		coloCountry: z.string().nullable().describe('ISO country of that data center.')
+	})
+	.meta({ id: 'FleetProjectCounts' });
+
+export const fleetProjectSchema = z
+	.object({
+		projectId: z.string(),
+		demo: z.boolean().describe('Matches the browser-demo naming convention (`demo-<hex>`).'),
+		firstSeenAt: z.iso.datetime().nullable(),
+		lastSeenAt: z.iso.datetime().nullable(),
+		events: z.number().int(),
+		counts: fleetProjectCountsSchema
+			.nullable()
+			.describe('Null when the project was beyond the fan-out limit or unreachable.')
+	})
+	.meta({ id: 'FleetProject' });
+
+export const fleetTotalsSchema = z
+	.object({
+		projects: z.number().int(),
+		demoProjects: z.number().int(),
+		users: z.number().int(),
+		registeredUsers: z.number().int(),
+		anonymousUsers: z.number().int(),
+		activeSessions: z.number().int(),
+		uncountedProjects: z.number().int()
+	})
+	.meta({ id: 'FleetTotals' });
+
+export const fleetOverviewSchema = z
+	.object({
+		generatedAt: z.iso.datetime(),
+		source: z
+			.enum(['analytics-engine', 'local-d1', 'none'])
+			.describe('Where the project list came from.'),
+		projects: z.array(fleetProjectSchema),
+		totals: fleetTotalsSchema,
+		error: z.string().optional()
+	})
+	.meta({ id: 'FleetOverview' });
+
+export const agentChatMessageSchema = z
+	.object({
+		id: z.string(),
+		role: z.enum(['user', 'agent']),
+		content: z.string(),
+		createdAt: z.iso.datetime()
+	})
+	.meta({ id: 'AgentChatMessage' });
+
+export const agentChatReplySchema = z
+	.object({
+		question: z.string(),
+		topic: z.literal('ai-analysis'),
+		answer: z.string(),
+		mode: z.literal('workers-ai'),
+		model: z.string(),
+		userMessage: agentChatMessageSchema,
+		agentMessage: agentChatMessageSchema
+	})
+	.meta({ id: 'AgentChatReply' });
+
+export const registryProjectSchema = z
+	.object({
+		id: z.string(),
+		name: z.string(),
+		/** Root project this row branches from; null = a root project. */
+		parentId: z.string().nullable(),
+		/** The branch's short name (`staging`); null on roots (`main`). */
+		branchName: z.string().nullable(),
+		/** Owning organization (console AuthAgent org id); null = unowned
+		 * legacy/self-hosted row, visible to any operator. */
+		orgId: z.string().nullable(),
+		createdAt: z.iso.datetime()
+	})
+	.meta({ id: 'RegistryProject', description: 'A project or branch this installation owns.' });
+
+export const projectRegistryStateSchema = z
+	.object({ projects: z.array(registryProjectSchema) })
+	.meta({ id: 'ProjectRegistryState' });
+
+export const projectBranchesSchema = z
+	.object({ branches: z.array(registryProjectSchema) })
+	.meta({ id: 'ProjectBranches', description: "A root project's branches, oldest first." });
+
+// ---------------------------------------------------------------------------
+// DB agent DTOs. Keep in sync with agents/db/src/schemas.ts and
+// agents/db/src/agent.ts - deliberately copied, never imported (the agent is
+// its own TypeScript project with its own generated Env).
+
+export const dbAccessModeSchema = z.enum(['public', 'auth', 'owner']);
+
+const dbFieldPath = z
+	.string()
+	.max(128)
+	.regex(/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,3}$/);
+const dbScalar = z.union([z.string().max(1024), z.number(), z.boolean(), z.null()]);
+
+export const dbQuerySchema = z
+	.object({
+		where: z
+			.array(
+				z.object({
+					field: dbFieldPath,
+					op: z.enum(['==', '!=', '<', '<=', '>', '>=', 'in', 'array-contains']),
+					value: z.union([dbScalar, z.array(dbScalar).min(1).max(20)])
+				})
+			)
+			.max(10)
+			.optional(),
+		orderBy: z
+			.array(z.object({ field: dbFieldPath, direction: z.enum(['asc', 'desc']) }))
+			.max(2)
+			.optional(),
+		limit: z.number().int().min(1).max(200).optional(),
+		cursor: z.string().optional()
+	})
+	.meta({
+		id: 'DbQuery',
+		description:
+			'Filtered query: AND-combined where clauses over dotted JSON field paths, up to two orderBy fields (document id is always the final tiebreak), a page limit, and an opaque continuation cursor (REST only).'
+	});
+
+export const dbDocumentSchema = z
+	.object({
+		id: z.string(),
+		data: z.record(z.string(), z.unknown()),
+		owner: z.string().nullable(),
+		createdAt: z.iso.datetime(),
+		updatedAt: z.iso.datetime()
+	})
+	.meta({ id: 'DbDocument', description: 'A document: metadata outside data, no collisions.' });
+
+export const dbQueryResultSchema = z
+	.object({ docs: z.array(dbDocumentSchema), nextCursor: z.string().optional() })
+	.meta({ id: 'DbQueryResult' });
+
+export const dbCreateRequestSchema = z
+	.object({ id: z.string().optional(), data: z.record(z.string(), z.unknown()) })
+	.meta({ id: 'DbCreateRequest' });
+
+export const dbWriteRequestSchema = z
+	.record(z.string(), z.unknown())
+	.meta({ id: 'DbWriteRequest', description: 'The document data (PUT replaces, PATCH merges).' });
+
+/** The auth agent's permission-key grammar: `resource:action` or `*`. */
+export const dbPermissionKeySchema = z
+	.string()
+	.trim()
+	.max(64)
+	.regex(/^(\*|[a-z][a-z0-9-]*(:[a-z][a-z0-9-]*)*)$/);
+
+export const dbFieldRuleSchema = z
+	.object({
+		type: z.enum(['string', 'number', 'boolean', 'object', 'array', 'null', 'any']).default('any'),
+		required: z.boolean().default(false),
+		maxLength: z.number().int().min(0).max(131072).optional(),
+		min: z.number().optional(),
+		max: z.number().optional(),
+		enum: z.array(dbScalar).min(1).max(20).optional()
+	})
+	.meta({
+		id: 'DbFieldRule',
+		description:
+			'One field rule: a JSON type, required flag, maxLength for strings/arrays, min/max for numbers, and an allowed-values enum.'
+	});
+
+export const dbValidatorSchema = z
+	.object({
+		fields: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/), dbFieldRuleSchema),
+		additionalFields: z.enum(['allow', 'reject']).default('allow')
+	})
+	.refine(
+		(validator) => {
+			const count = Object.keys(validator.fields).length;
+			return count >= 1 && count <= 20;
+		},
+		{ message: 'a validator declares 1 to 20 top-level fields' }
+	)
+	.meta({
+		id: 'DbValidator',
+		description:
+			'Rules-lite document validation over top-level fields, enforced on the public write path (operator surfaces bypass it, like the Firestore Admin SDK bypasses security rules).'
+	});
+
+export const dbReplicationModeSchema = z.enum(['off', 'auto']);
+
+export const dbCollectionConfigSchema = z
+	.object({
+		readAccess: dbAccessModeSchema,
+		writeAccess: dbAccessModeSchema,
+		readPermission: dbPermissionKeySchema.nullable().optional(),
+		writePermission: dbPermissionKeySchema.nullable().optional(),
+		validator: dbValidatorSchema.nullable().optional(),
+		replication: dbReplicationModeSchema.optional()
+	})
+	.meta({
+		id: 'DbCollectionConfig',
+		description:
+			'Access modes: public (anyone), auth (any valid project JWT), owner (results and writes scoped to the token subject). Optional permission keys additionally require that claim on the JWT (auth/owner modes; `*` in the claim always passes); an optional validator enforces document rules on public writes. Replication defaults to auto (reads served from per-region replicas); `off` opts a single-region shard out. Omitted fields stay unchanged, explicit null clears.'
+	});
+
+export const dbCollectionSummarySchema = z
+	.object({
+		name: z.string(),
+		readAccess: dbAccessModeSchema,
+		writeAccess: dbAccessModeSchema,
+		// Tolerant on purpose: agent STATE is persisted, so a project
+		// provisioned before these fields existed still broadcasts the old
+		// summary shape until its next sync - a strict parse would 502 the
+		// whole db page for exactly the projects that already have data.
+		readPermission: z.string().nullable().catch(null),
+		writePermission: z.string().nullable().catch(null),
+		validator: dbValidatorSchema.nullable().catch(null),
+		replication: z.enum(['off', 'auto']).catch('off'),
+		docs: z.number()
+	})
+	.meta({ id: 'DbCollectionSummary' });
+
+export const dbActivityEventSchema = z
+	.object({
+		id: z.string(),
+		type: z.enum([
+			'project.provisioned',
+			'collection.created',
+			'collection.deleted',
+			'collection.configured',
+			'collection.restored',
+			'documents.changed',
+			'documents.imported',
+			'table.created',
+			'table.configured',
+			'table.deleted',
+			'table.restored',
+			'rows.changed',
+			'rows.imported'
+		]),
+		message: z.string(),
+		at: z.iso.datetime()
+	})
+	.meta({ id: 'DbActivityEvent' });
+
+// --- Tables (phase T1 of docs/db-scale-plan.md) ---
+
+export const dbColumnTypeSchema = z.enum(['text', 'integer', 'real', 'boolean', 'json']);
+
+export const dbTableColumnSchema = z
+	.object({
+		name: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
+		type: dbColumnTypeSchema,
+		nullable: z.boolean().optional(),
+		default: dbScalar.optional(),
+		unique: z.boolean().optional(),
+		index: z.boolean().optional(),
+		maxLength: z.number().int().min(0).optional(),
+		min: z.number().optional(),
+		max: z.number().optional(),
+		enum: z.array(dbScalar).min(1).max(20).optional()
+	})
+	.meta({
+		id: 'DbTableColumn',
+		description:
+			'One declared column. Types are enforced on write; `id`, `owner`, `created_at`, and `updated_at` are reserved system columns. NOT NULL without a default means required-on-write.'
+	});
+
+export const dbTableConfigSchema = z
+	.object({
+		readAccess: dbAccessModeSchema,
+		writeAccess: dbAccessModeSchema,
+		readPermission: dbPermissionKeySchema.nullable().optional(),
+		writePermission: dbPermissionKeySchema.nullable().optional(),
+		columns: z.array(dbTableColumnSchema).min(1).max(64),
+		replication: dbReplicationModeSchema.optional()
+	})
+	.meta({
+		id: 'DbTableConfig',
+		description:
+			'The full desired table schema plus access modes. Additive changes apply as DDL; destructive changes (drop/retype/renullability) are refused - export, recreate, and import instead. Replication defaults to auto; `off` opts out, omitted = unchanged.'
+	});
+
+export const dbTableSummarySchema = z
+	.object({
+		name: z.string(),
+		readAccess: dbAccessModeSchema,
+		writeAccess: dbAccessModeSchema,
+		readPermission: z.string().nullable().catch(null),
+		writePermission: z.string().nullable().catch(null),
+		columns: z.array(dbTableColumnSchema).catch([]),
+		replication: z.enum(['off', 'auto']).catch('off'),
+		rows: z.number()
+	})
+	.meta({ id: 'DbTableSummary' });
+
+// Mirrors RepStatus in agents/db/src/schemas.ts (GET /admin/replication/:name).
+export const dbReplicaSchema = z
+	.object({
+		/** `r:<region>:<n>` - the instance-name suffix that makes it a replica. */
+		id: z.string(),
+		region: z.string(),
+		appliedLsn: z.number(),
+		lagLsn: z.number(),
+		/** Holds live subscribers, so the primary RPC-pushes every write to it. */
+		push: z.boolean(),
+		/** Reported hibernatable-socket count; at the spawn threshold new
+		 * subscribers route to the next sibling. Tolerant for pre-sibling
+		 * agents that did not report it. */
+		sockets: z.number().catch(0),
+		lastSeenAt: z.iso.datetime()
+	})
+	.meta({ id: 'DbReplica' });
+
+export const dbReplicationStatusSchema = z
+	.object({
+		enabled: z.boolean(),
+		/** Parent-owned restore epoch; a bump forces replica re-bootstrap. */
+		epoch: z.number(),
+		lastLsn: z.number(),
+		horizonLsn: z.number(),
+		/** Empty when disabled - and often when enabled too: replicas materialize
+		 * in a region the first time that region reads. */
+		replicas: z.array(dbReplicaSchema),
+		/** The primary's own location (/cdn-cgi/trace; nulls in local dev), so
+		 * the replication map can place the hub where the DO really lives. */
+		primary: z.object({ colo: z.string().nullable(), country: z.string().nullable() }).optional()
+	})
+	.meta({
+		id: 'DbReplicationStatus',
+		description:
+			'Per-shard replication status: the primary change-log position and every durably registered region replica with its applied position and lag.'
+	});
+
+export const dbAggregateRequestSchema = z
+	.object({
+		where: dbQuerySchema.shape.where,
+		aggregates: z.record(
+			z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,31}$/),
+			z.object({
+				op: z.enum(['count', 'sum', 'avg']),
+				field: dbFieldPath.optional()
+			})
+		)
+	})
+	.meta({
+		id: 'DbAggregateRequest',
+		description:
+			'count/sum/avg (1-5 per request, keyed by result alias) over the same where clauses as a query. count takes no field; sum/avg require one and skip non-numeric values.'
+	});
+
+export const dbAggregateResultSchema = z
+	.object({ results: z.record(z.string(), z.number().nullable()) })
+	.meta({
+		id: 'DbAggregateResult',
+		description: 'Aggregate values by alias. sum of nothing is 0; avg of nothing is null.'
+	});
+
+export const dbImportReportSchema = z
+	.object({
+		imported: z.number(),
+		updated: z.number(),
+		errors: z.array(z.object({ line: z.number(), error: z.string() }))
+	})
+	.meta({
+		id: 'DbImportReport',
+		description:
+			'NDJSON import outcome: fresh documents, replaced documents, and per-line failures (1-based line numbers).'
+	});
+
+export const dbRestoreRequestSchema = z
+	.object({
+		timestamp: z.iso.datetime().optional(),
+		bookmark: z.string().optional()
+	})
+	.meta({
+		id: 'DbRestoreRequest',
+		description:
+			'Roll the collection back to a wall-clock time within the past 30 days, or to an exact bookmark (the undo path). Exactly one of the two.'
+	});
+
+export const dbRestoreResultSchema = z
+	.object({ restored: z.boolean(), undoBookmark: z.string() })
+	.meta({
+		id: 'DbRestoreResult',
+		description: 'Restoring to undoBookmark reverses the rollback.'
+	});
+
+export const dbRestorePointSchema = z
+	.object({ bookmark: z.string(), reason: z.string(), capturedAt: z.iso.datetime() })
+	.meta({
+		id: 'DbRestorePoint',
+		description:
+			'A named PITR marker (manual checkpoint, before import, before rollback). Markers are conveniences - restore-by-timestamp reaches any moment in the 30-day window.'
+	});
+
+export const dbRestorePointsSchema = z
+	.object({ supported: z.boolean(), points: z.array(dbRestorePointSchema) })
+	.meta({
+		id: 'DbRestorePoints',
+		description:
+			'Captured restore points plus whether this environment supports point-in-time recovery at all (local development does not).'
+	});
+
+export const dbBookmarkResolutionSchema = z
+	.object({ bookmark: z.string(), at: z.iso.datetime() })
+	.meta({
+		id: 'DbBookmarkResolution',
+		description: 'The closest available bookmark for a wall-clock time, D1-restore-style.'
+	});
+
+export const dbAgentStateSchema = z
+	.object({
+		projectId: z.string(),
+		provisionedAt: z.iso.datetime().nullable(),
+		allowedOrigins: z.array(z.string()),
+		collections: z.array(dbCollectionSummarySchema),
+		// Tolerant like the summary fields: state persisted before tables
+		// existed still parses (the agent re-syncs on its next wake).
+		tables: z.array(dbTableSummarySchema).catch([]),
+		totalDocs: z.number(),
+		totalRows: z.number().catch(0),
+		rev: z.number(),
+		totalEvents: z.number(),
+		lastEventAt: z.iso.datetime().nullable(),
+		events: z.array(dbActivityEventSchema)
+	})
+	.meta({
+		id: 'DbAgentState',
+		description: 'Live coordinator state synced to dashboards; rev bumps drive refetches.'
+	});
+
+export const dbOverviewSchema = z
+	.object({
+		projectId: z.string(),
+		collections: z.array(dbCollectionSummarySchema),
+		tables: z.array(dbTableSummarySchema).catch([]),
+		/** Where the coordinator DO runs. Places the Replication map's hub
+		 * before any shard exists to report its own colo; `.catch` because an
+		 * agent deployed before this field existed simply omits it. */
+		location: z
+			.object({ colo: z.string().nullable(), country: z.string().nullable() })
+			.catch({ colo: null, country: null }),
+		state: dbAgentStateSchema
+	})
+	.meta({ id: 'DbOverview' });
+
+export const dbSubscribeFrameSchema = z
+	.object({
+		type: z.literal('subscribe'),
+		id: z.string(),
+		query: dbQuerySchema,
+		token: z.string().optional()
+	})
+	.meta({
+		id: 'DbSubscribeFrame',
+		description:
+			'Client frame on the live-query WebSocket (GET /collections/{name}/subscribe). The token is the project JWT for auth/owner collections.'
+	});
+
+export const dbServerFrameSchema = z
+	.union([
+		z.object({ type: z.literal('snapshot'), id: z.string(), docs: z.array(dbDocumentSchema) }),
+		z.object({
+			type: z.literal('change'),
+			id: z.string(),
+			kind: z.enum(['added', 'modified', 'removed']),
+			doc: dbDocumentSchema
+		}),
+		z.object({ type: z.literal('unsubscribed'), id: z.string() }),
+		z.object({
+			type: z.literal('error'),
+			id: z.string().optional(),
+			code: z.string(),
+			message: z.string()
+		})
+	])
+	.meta({
+		id: 'DbServerFrame',
+		description:
+			'Server frames on the live-query WebSocket: an initial snapshot in query order, then added/modified/removed deltas as writes happen.'
+	});
+
+// --- Hosting agent (mirrors agents/hosting/src/agent.ts) ---
+
+export const hostingAppSchema = z
+	.object({
+		name: z.string().describe('The operator-chosen app name.'),
+		subdomain: z
+			.string()
+			.describe('What was ACTUALLY claimed - auto-numbered when the wanted name was taken.'),
+		url: z.string().nullable().describe('Live URL; null while no serving domain is configured.'),
+		deployCount: z.number().int(),
+		lastDeployAt: z.iso.datetime().nullable(),
+		createdAt: z.iso.datetime()
+	})
+	.meta({
+		id: 'HostingApp',
+		description:
+			'One deployed app: a user Worker (assets and/or modules) in the dispatch namespace.'
+	});
+
+export const hostingDeploySchema = z
+	.object({
+		id: z.string(),
+		appName: z.string(),
+		subdomain: z.string(),
+		url: z.string().nullable(),
+		status: z.enum(['live', 'stub']),
+		hasWorker: z.boolean(),
+		assetCount: z.number().int(),
+		assetBytes: z.number().int(),
+		moduleBytes: z.number().int(),
+		createdAt: z.iso.datetime()
+	})
+	.meta({
+		id: 'HostingDeploy',
+		description: 'One deploy. `stub` means recorded without a dispatch namespace (local/e2e).'
+	});
+
+export const hostingOverviewSchema = z
+	.object({
+		projectId: z.string(),
+		provisionedAt: z.iso.datetime().nullable(),
+		apps: z.array(hostingAppSchema),
+		recentDeploys: z.array(hostingDeploySchema),
+		totalDeploys: z.number().int(),
+		configured: z.boolean().describe('Whether deploys can complete on this install.'),
+		stub: z.boolean()
+	})
+	.meta({ id: 'HostingOverview' });
+
+export const hostingDeployPageSchema = z
+	.object({
+		deploys: z.array(hostingDeploySchema),
+		total: z.number().int(),
+		cursor: z.string().nullable().describe('Keyset cursor for the next page; null on the last one.')
+	})
+	.meta({ id: 'HostingDeployPage' });
+
+export const hostingClaimSchema = z
+	.object({
+		subdomain: z.string(),
+		appName: z.string(),
+		created: z.boolean().describe('False when an existing claim was reused (or on a dry run).')
+	})
+	.meta({
+		id: 'HostingClaim',
+		description:
+			'A resolved subdomain claim. Taken names auto-number (`name-2`, `name-3`, ...) - the resolved subdomain is persisted on first claim and reused verbatim afterwards.'
+	});
+
+export const hostingClaimRequestSchema = z
+	.object({
+		app: z.string().describe('The wanted app name (subdomain charset, 3-48 chars).'),
+		dry: z.boolean().optional().describe('Only report what would be claimed.')
+	})
+	.meta({ id: 'HostingClaimRequest' });
+
+export const deployTokenSchema = z
+	.object({
+		id: z.string(),
+		name: z.string(),
+		createdAt: z.iso.datetime(),
+		lastUsedAt: z.iso.datetime().nullable()
+	})
+	.meta({
+		id: 'DeployToken',
+		description:
+			'Deploy-token metadata. The secret is shown once at mint and stored only as a SHA-256 digest.'
+	});
+
+export const mintDeployTokenSchema = z
+	.object({ name: z.string().describe('A label, e.g. the repository this token deploys from.') })
+	.meta({ id: 'MintDeployTokenRequest' });
+
+export const githubConnectionSchema = z
+	.object({
+		id: z.string(),
+		projectId: z.string().describe('The ROOT project; branches ride the same connection.'),
+		appName: z.string(),
+		installationId: z.number().int(),
+		repoId: z.number().int(),
+		repoFullName: z.string(),
+		defaultBranch: z.string(),
+		mode: z
+			.enum(['build', 'direct'])
+			.describe(
+				'`build` adds a workflow and trusts the Actions OIDC token; `direct` deploys the pushed tree from the webhook, with no runner and no file in the repository.'
+			),
+		assetsDir: z
+			.string()
+			.nullable()
+			.describe('Direct mode only: repo-relative directory published as assets.'),
+		createdAt: z.iso.datetime(),
+		lastEventAt: z.iso.datetime().nullable()
+	})
+	.meta({
+		id: 'GithubConnection',
+		description:
+			'A repository connected to one project+app. Made on a ROOT project; a push to the default branch deploys the root and any other branch deploys `<root>--<branch>`.'
+	});
+
+export const mintedDeployTokenSchema = z
+	.object({
+		id: z.string(),
+		name: z.string(),
+		token: z.string().describe('The `cfbd_...` secret - shown exactly once.'),
+		createdAt: z.iso.datetime()
+	})
+	.meta({ id: 'MintedDeployToken' });
+
+export type AuthActivityEvent = z.infer<typeof authActivityEventSchema>;
+export type RoleDefinition = z.infer<typeof roleDefinitionSchema>;
+export type AuthAgentState = z.infer<typeof authAgentStateSchema>;
+export type OverviewUser = z.infer<typeof overviewUserSchema>;
+export type OverviewSession = z.infer<typeof overviewSessionSchema>;
+export type AuthOverview = z.infer<typeof authOverviewSchema>;
+export type UserPage = z.infer<typeof userPageSchema>;
+export type SessionPage = z.infer<typeof sessionPageSchema>;
+export type AuthAnalytics = z.infer<typeof authAnalyticsSchema>;
+export type FleetProjectCounts = z.infer<typeof fleetProjectCountsSchema>;
+export type FleetProject = z.infer<typeof fleetProjectSchema>;
+export type FleetTotals = z.infer<typeof fleetTotalsSchema>;
+export type FleetOverview = z.infer<typeof fleetOverviewSchema>;
+export type AgentChatMessage = z.infer<typeof agentChatMessageSchema>;
+export type AgentChatReply = z.infer<typeof agentChatReplySchema>;
+export type RegistryProject = z.infer<typeof registryProjectSchema>;
+export type ProjectRegistryState = z.infer<typeof projectRegistryStateSchema>;
+export type ProjectBranches = z.infer<typeof projectBranchesSchema>;
+export type DbAccessMode = z.infer<typeof dbAccessModeSchema>;
+export type DbQuery = z.infer<typeof dbQuerySchema>;
+export type DbDocument = z.infer<typeof dbDocumentSchema>;
+export type DbQueryResult = z.infer<typeof dbQueryResultSchema>;
+export type DbFieldRule = z.infer<typeof dbFieldRuleSchema>;
+export type DbValidator = z.infer<typeof dbValidatorSchema>;
+export type DbCollectionSummary = z.infer<typeof dbCollectionSummarySchema>;
+export type DbColumnType = z.infer<typeof dbColumnTypeSchema>;
+export type DbTableColumn = z.infer<typeof dbTableColumnSchema>;
+export type DbTableConfig = z.infer<typeof dbTableConfigSchema>;
+export type DbTableSummary = z.infer<typeof dbTableSummarySchema>;
+export type DbActivityEvent = z.infer<typeof dbActivityEventSchema>;
+export type DbAgentState = z.infer<typeof dbAgentStateSchema>;
+export type DbOverview = z.infer<typeof dbOverviewSchema>;
+export type DbAggregateRequest = z.infer<typeof dbAggregateRequestSchema>;
+export type DbImportReport = z.infer<typeof dbImportReportSchema>;
+export type DbRestoreResult = z.infer<typeof dbRestoreResultSchema>;
+export type DbRestorePoint = z.infer<typeof dbRestorePointSchema>;
+export type DbRestorePoints = z.infer<typeof dbRestorePointsSchema>;
+export type DbReplicationMode = z.infer<typeof dbReplicationModeSchema>;
+export type DbReplica = z.infer<typeof dbReplicaSchema>;
+export type DbReplicationStatus = z.infer<typeof dbReplicationStatusSchema>;
+export type HostingApp = z.infer<typeof hostingAppSchema>;
+export type HostingDeploy = z.infer<typeof hostingDeploySchema>;
+export type HostingOverview = z.infer<typeof hostingOverviewSchema>;
+export type HostingDeployPage = z.infer<typeof hostingDeployPageSchema>;
+export type HostingClaim = z.infer<typeof hostingClaimSchema>;
+export type DeployTokenInfo = z.infer<typeof deployTokenSchema>;
+export type GithubConnectionInfo = z.infer<typeof githubConnectionSchema>;
+export type MintedDeployToken = z.infer<typeof mintedDeployTokenSchema>;

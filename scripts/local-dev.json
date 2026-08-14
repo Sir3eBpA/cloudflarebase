@@ -1,0 +1,23 @@
+{
+	"prefix": "name",
+	"killOthersOn": ["failure"],
+	"restartTries": 0,
+	"commands": [
+		{
+			"name": "auth-agent",
+			"command": "npm run dev --prefix ./agents/auth"
+		},
+		{
+			"name": "db-agent",
+			"command": "npm run dev --prefix ./agents/db"
+		},
+		{
+			"name": "hosting-agent",
+			"command": "npm run dev --prefix ./agents/hosting"
+		},
+		{
+			"name": "web",
+			"command": "wait-on tcp:localhost:8788 tcp:localhost:8789 tcp:localhost:8790 && vite dev --port 5173 --open --host"
+		}
+	]
+}

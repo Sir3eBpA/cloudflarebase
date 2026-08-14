@@ -1,0 +1,327 @@
+/**
+ * For more details on how to configure Wrangler, refer to:
+ * https://developers.cloudflare.com/workers/wrangler/configuration/
+ */
+{
+	/**
+	 * The top level is the SELF-HOSTED default: `wrangler deploy` from a fresh
+	 * clone works, publishes to workers.dev, and leaves the console private
+	 * because DEMO_MODE is unset.
+	 *
+	 * cloudflarebase.com's own settings - its name, custom domain, and the
+	 * public demo - live under env.production, so this project's deployment is
+	 * one environment among several rather than the thing everyone inherits.
+	 */
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "cloudflarebase",
+	"main": ".svelte-kit/cloudflare/_worker.js",
+	"compatibility_date": "2026-07-10",
+	"compatibility_flags": ["nodejs_compat", "nodejs_als"],
+	"assets": {
+		"binding": "ASSETS",
+		"directory": ".svelte-kit/cloudflare"
+	},
+	"observability": {
+		"logs": {
+			"enabled": true,
+			"invocation_logs": true
+		},
+		"traces": {
+			"enabled": true
+		}
+	},
+	"upload_source_maps": true,
+	"preview_urls": true,
+	// A self-hosted deploy needs a URL it can reach immediately; add a custom
+	// domain later by copying the routes block from env.production.
+	"workers_dev": true,
+
+	// DEMO_MODE is deliberately absent here. Setting it opens ephemeral
+	// demo-<hex> projects to anonymous visitors, which is what makes
+	// cloudflarebase.com playable and exactly what a private install must not
+	// do. Unset means the console requires an operator session.
+	//
+	// PUBLIC_SENTRY_DSN covers server and browser reporting alike (a DSN is
+	// not a secret; it ships in the client bundle by design). Empty because a
+	// committed DSN would make this project the sink for every fork's errors.
+	"vars": {
+		"CHAT_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+		"PUBLIC_SENTRY_DSN": "test",
+		"PUBLIC_SENTRY_ENV": "production"
+	},
+
+	// The project copilot: the tool-calling loop runs in this Worker's chat
+	// route and reads both agents over the service bindings below.
+	"ai": {
+		"binding": "AI"
+	},
+
+	// No required secrets: a fresh clone deploys with zero configuration.
+	// ADMIN_SECRET is optional - /admin (the fleet dashboard) reports itself
+	// unconfigured until you enable it with `wrangler secret put ADMIN_SECRET`.
+	// cloudflarebase.com's own environments below do require it.
+
+	"services": [
+		{ "binding": "AUTH_AGENT", "service": "auth-agent" },
+		{ "binding": "DB_AGENT", "service": "db-agent" },
+		{ "binding": "HOSTING_AGENT", "service": "hosting-agent" }
+	],
+
+	// Control plane: the project registry. `database_id` is deliberately
+	// omitted so `wrangler deploy` provisions the database on first deploy and
+	// writes the id back here - a self-hosted install has no setup step, and
+	// the Deploy to Cloudflare button provisions it the same way. The schema is
+	// applied at runtime by src/lib/server/db.
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "cloudflarebase-control-plane","database_id": "a3d89771-1af6-4610-8115-5b421f3e3541"
+		}
+	],
+
+	// Per-IP abuse control over /api/* (hooks.server.ts). It covers the REST
+	// proxy base as well as the console, so it is an application throughput
+	// limit, not just a console one - the old 100/60s was 1.7 req/s and would
+	// 429 any real app using /api/projects/<id>/db/**.
+	//
+	// 1000/10s is 100 req/s per IP. The ceiling that decides this is the shard,
+	// not the console: a Durable Object is single-threaded at ~1k req/s, so a
+	// per-IP allowance anywhere near that lets ONE client saturate a whole
+	// project and the limiter stops protecting what it exists to protect. 100
+	// req/s leaves ~10x headroom while still being 60x the old value.
+	//
+	// `period` accepts ONLY 10 or 60 (Cloudflare's own constraint). The same
+	// rate as 6000/60s would let one client burn the whole minute's budget in a
+	// second and then starve for 59.
+	//
+	// The counter is per Cloudflare LOCATION, not global: one key accumulates
+	// independently in each colo, so the real allowance is a multiple of this.
+	// Sizing it as a hard global cap would be wrong.
+	//
+	// Keying on IP is an abuse ceiling, NOT fair-share: a browser app is one IP
+	// per end user, but a customer's server-side backend is thousands of end
+	// users behind one. Real per-tenant throughput limiting belongs per project.
+	//
+	// Auth's own limiter is separate and deliberately tighter (agents/auth
+	// src/auth.ts: sign-in/sign-up stay at 10/min - that one is anti-credential
+	// -stuffing, not throughput).
+	"ratelimits": [
+		{
+			"name": "API_RATE_LIMITER",
+			// Namespace ids are per-account and arbitrary; any stable number works.
+			"namespace_id": "1001",
+			"simple": { "limit": 1000, "period": 10 }
+		}
+	],
+
+	"env": {
+		"local": {
+			"routes": [],
+
+			// ADMIN_SECRET gates the /admin fleet dashboard. Plain var only in
+			// local/test; set it with `wrangler secret put ADMIN_SECRET` (and
+			// `--env preview`) for deployed environments.
+			"vars": {
+				"ADMIN_SECRET": "local-admin-secret",
+				"CHAT_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+				"DEMO_MODE": "true"
+			},
+
+			// Workers AI has no local simulator; local dev runs inference against
+			// the real account (mirrors agents/auth env.local).
+			"ai": {
+				"binding": "AI",
+				"remote": true
+			},
+
+			"d1_databases": [
+				{
+					"binding": "DB",
+					"database_name": "cloudflarebase-control-plane",
+					"database_id": "local"
+				}
+			],
+
+			"kv_namespaces": [
+				{
+					"binding": "KV",
+					"id": "KV"
+				}
+			],
+
+			"services": [
+				{ "binding": "AUTH_AGENT", "service": "auth-agent-local" },
+				{ "binding": "DB_AGENT", "service": "db-agent-local" },
+				{ "binding": "HOSTING_AGENT", "service": "hosting-agent-local" }
+			],
+			"ratelimits": [
+				{
+					"name": "API_RATE_LIMITER",
+					"namespace_id": "4511764382",
+					"simple": { "limit": 1000, "period": 10 }
+				}
+			]
+		},
+
+		// Isolated environment for Playwright e2e runs - same shape as production
+		// (built worker in workerd + service binding), but bound to auth-agent-test.
+		"test": {
+			"routes": [],
+
+			// Fixed test-only admin password; keep aligned with wrangler.e2e.jsonc.
+			// No `ai` binding on purpose: e2e chat requests take the 502 path
+			// deterministically, exactly like the test auth agent before it.
+			"vars": {
+				"ADMIN_SECRET": "e2e-admin-secret",
+				"CHAT_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+				"DEMO_MODE": "true"
+			},
+
+			"d1_databases": [
+				{
+					"binding": "DB",
+					"database_name": "cloudflarebase-control-plane",
+					"database_id": "local"
+				}
+			],
+
+			"kv_namespaces": [
+				{
+					"binding": "KV",
+					"id": "KV"
+				}
+			],
+
+			"services": [
+				{ "binding": "AUTH_AGENT", "service": "auth-agent-test" },
+				{ "binding": "DB_AGENT", "service": "db-agent-test" },
+				{ "binding": "HOSTING_AGENT", "service": "hosting-agent-test" }
+			],
+			"ratelimits": [
+				{
+					"name": "API_RATE_LIMITER",
+					"namespace_id": "4511764383",
+					"simple": { "limit": 1000, "period": 10 }
+				}
+			]
+		},
+
+		// cloudflarebase.com itself. Deployed with `npm run deploy:production`;
+		// nobody else needs this environment. Wrangler does not inherit
+		// top-level vars into an environment, so they are repeated in full.
+		"production": {
+			"name": "cloudflarebase-com",
+			"workers_dev": false,
+			"routes": [
+				{
+					"pattern": "cloudflarebase.com",
+					"custom_domain": true
+				}
+			],
+			"vars": {
+				"CHAT_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+				"DEMO_MODE": "true",
+				// Committed on purpose: env.production is cloudflarebase.com's own
+				// block (forks deploy the top level, whose DSN stays empty), and a
+				// DSN is browser-visible by design anyway.
+				"PUBLIC_SENTRY_DSN": "https://50ed6e26b886124ac39e983efb72144d@o4510375271530496.ingest.de.sentry.io/4511764380778576",
+				"PUBLIC_SENTRY_ENV": "production"
+			},
+			"ai": {
+				"binding": "AI"
+			},
+			"d1_databases": [
+				{
+					"binding": "DB",
+					"database_name": "cloudflarebase-control-plane"
+				}
+			],
+			"services": [
+				{ "binding": "AUTH_AGENT", "service": "auth-agent" },
+				{ "binding": "DB_AGENT", "service": "db-agent" },
+				{ "binding": "HOSTING_AGENT", "service": "hosting-agent" }
+			],
+			"ratelimits": [
+				{
+					"name": "API_RATE_LIMITER",
+					"namespace_id": "4511764381",
+					"simple": { "limit": 1000, "period": 10 }
+				}
+			],
+			"secrets": {
+				"required": ["ADMIN_SECRET"]
+			}
+		},
+
+		// Preview is a version-level environment of the SAME Worker, not a
+		// second Worker: Workers Builds is connected to cloudflarebase-com and
+		// uploads non-production branches as preview versions, so the name here
+		// must match or CI overrides it and threatens a rename PR. What preview
+		// actually changes is the bindings - AUTH_AGENT targets the preview
+		// agent - and versions carry their own bindings.
+		"preview": {
+			"name": "cloudflarebase-com",
+			"workers_dev": false,
+			"routes": [],
+			"vars": {
+				"CHAT_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+				"DEMO_MODE": "true",
+				"PUBLIC_SENTRY_DSN": "https://093f7505d223a871223f9a15130ef116@o4510375271530496.ingest.de.sentry.io/4511764377043024",
+				"PUBLIC_SENTRY_ENV": "preview"
+			},
+			"ai": {
+				"binding": "AI"
+			},
+			"ratelimits": [
+				{
+					"name": "API_RATE_LIMITER",
+					"namespace_id": "4511764384",
+					"simple": { "limit": 1000, "period": 10 }
+				}
+			],
+			// Preview gets its own control plane. Registry rows are only
+			// meaningful relative to the agent binding that wrote them, and the
+			// schema is applied at runtime - sharing production's database would
+			// let preview code migrate it and cross-erase the other agent's
+			// projects on delete fan-out.
+			"d1_databases": [
+				{
+					"binding": "DB",
+					"database_name": "cloudflarebase-control-plane-preview"
+				}
+			],
+			"services": [
+				{ "binding": "AUTH_AGENT", "service": "auth-agent-preview" },
+				{ "binding": "DB_AGENT", "service": "db-agent-preview" },
+				{ "binding": "HOSTING_AGENT", "service": "hosting-agent-preview" }
+			],
+			"secrets": {
+				"required": ["ADMIN_SECRET"]
+			}
+		}
+	}
+
+	/**
+	 * Smart Placement
+	 * https://developers.cloudflare.com/workers/configuration/smart-placement/#smart-placement
+	 */
+	// "placement": {  "mode": "smart" }
+	/**
+	 * Bindings
+	 * Bindings allow your Worker to interact with resources on the Cloudflare Developer Platform, including
+	 * databases, object storage, AI inference, real-time communication and more.
+	 * https://developers.cloudflare.com/workers/runtime-apis/bindings/
+	 */
+	/**
+	 * Environment Variables
+	 * https://developers.cloudflare.com/workers/wrangler/configuration/#environment-variables
+	 * Note: Use secrets to store sensitive data.
+	 * https://developers.cloudflare.com/workers/configuration/secrets/
+	 */
+	// "vars": {  "MY_VARIABLE": "production_value" }
+	/**
+	 * Service Bindings (communicate between multiple Workers)
+	 * https://developers.cloudflare.com/workers/wrangler/configuration/#service-bindings
+	 */
+	// "services": [  {   "binding": "MY_SERVICE",   "service": "my-service"  } ]
+}
